@@ -110,7 +110,7 @@ input[type=text]{background:var(--bg);color:var(--fg);border:1px solid var(--lin
 </div>
 <div id="home"></div>
 <div id="sheet" hidden><div></div></div>
-<input type="file" id="file" accept="image/*" hidden>
+<input type="file" id="file" accept="image/jpeg,image/png,image/webp,image/heic,application/x-revela" hidden>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
@@ -277,7 +277,7 @@ function blurred(maxSide,passes){
 /* ---------- imagem, correção, pincel ---------- */
 let img=null,healed=null,healDirty=true,brushDirty=true,brushCanvas=[],fileName='exemplo';
 const MAXSIDE=Math.min(4096,gl?gl.getParameter(gl.MAX_TEXTURE_SIZE):2048);
-function setImage(source,w,h,saved){
+function setImage(source,w,h,saved){imgId++;segCache.clear();
  const k=Math.min(1,MAXSIDE/Math.max(w,h));img=el('canvas',{width:Math.round(w*k),height:Math.round(h*k)});
  const x=img.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,img.width,img.height);x.imageSmoothingQuality='high';x.drawImage(source,0,0,img.width,img.height);
  healDirty=brushDirty=true;S=migrate({...fresh(),...JSON.parse(JSON.stringify(saved||{}))});lutKey='';hist=[JSON.stringify(S)];hi=0;maskSel=-1;Z={s:1,x:0,y:0};syncUndo();buildPanel();draw()}
@@ -300,10 +300,69 @@ function paintStroke(c,st){
  const x=c.getContext('2d'),W=c.width,H=c.height,r=st.r*Math.max(W,H),f=st.feather/100;
  const stamp=(px,py)=>{const g=x.createRadialGradient(px,py,r*(1-f)*.95,px,py,r);const col=st.erase?'0,0,0':'255,255,255';g.addColorStop(0,`rgba(${col},.55)`);g.addColorStop(1,`rgba(${col},0)`);x.fillStyle=g;x.fillRect(px-r,py-r,r*2,r*2)};
  let prev=null;for(const[u,v]of st.pts){const px=u*W,py=v*H;if(!prev){stamp(px,py);prev=[px,py];continue}const d=Math.hypot(px-prev[0],py-prev[1]),step=Math.max(1,r*.18);for(let t=step;t<=d;t+=step)stamp(prev[0]+(px-prev[0])*t/d,prev[1]+(py-prev[1])*t/d);if(d>=step)prev=[px,py]}}
-const brushComps=()=>S.masks.flatMap(m=>m.comps.filter(c=>c.type===2));
+/* ---------- seleção automática de céu e objeto ---------- */
+const isMap=c=>c.type===2||c.type>=5;
+let imgId=0;const segCache=new Map();
+function segData(max){const k=Math.min(1,max/Math.max(img.width,img.height)),w=Math.max(8,Math.round(img.width*k)),h=Math.max(8,Math.round(img.height*k)),c=el('canvas',{width:w,height:h}),x=c.getContext('2d',{willReadFrequently:true});x.drawImage(healed,0,0,w,h);return{w,h,d:x.getImageData(0,0,w,h).data}}
+const near4=(i,w,h,f)=>{const x=i%w;if(x>0)f(i-1);if(x<w-1)f(i+1);if(i>=w)f(i-w);if(i<w*(h-1))f(i+w)};
+const diff=(d,i,j)=>(Math.abs(d[i*4]-d[j*4])+Math.abs(d[i*4+1]-d[j*4+1])+Math.abs(d[i*4+2]-d[j*4+2]))/3;
+function dilate(m,w,h,r){let a=m;for(let n=0;n<r;n++){const b=a.slice();for(let i=0;i<a.length;i++)if(a[i])near4(i,w,h,j=>b[j]=1);a=b}return a}
+function segSky(){const{w,h,d}=segData(420),N=w*h,L=new Float32Array(N),G=new Float32Array(N);
+ for(let i=0;i<N;i++)L[i]=d[i*4]*.21+d[i*4+1]*.72+d[i*4+2]*.07;
+ for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x;G[i]=Math.abs(L[i+1]-L[i-1])+Math.abs(L[i+w]-L[i-w])}
+ /* 1) cresce a partir do topo seguindo mudanças suaves */
+ const seed=new Uint8Array(N),q=[],ok=i=>L[i]>45||d[i*4+2]>d[i*4]+15;
+ for(let y=0;y<Math.max(2,h*.04);y++)for(let x=0;x<w;x++){const i=y*w+x;if(ok(i)&&G[i]<26){seed[i]=1;q.push(i)}}
+ while(q.length){const i=q.pop();near4(i,w,h,j=>{if(!seed[j]&&ok(j)&&G[j]<30&&diff(d,i,j)<9){seed[j]=1;q.push(j)}})}
+ /* 2) aprende as cores do céu e inclui pedaços separados por fios e galhos */
+ const B=16,bin=i=>(d[i*4]>>4)*B*B+(d[i*4+1]>>4)*B+(d[i*4+2]>>4);let cur=seed;
+ for(let pass=0;pass<4;pass++){const hist=new Uint8Array(B*B*B);
+  for(let i=0;i<N;i++)if(cur[i]&&G[i]<30){const r=d[i*4]>>4,g=d[i*4+1]>>4,b=d[i*4+2]>>4;for(let a=-1;a<2;a++)for(let e=-1;e<2;e++)for(let f=-1;f<2;f++){const R=r+a,Gg=g+e,Bb=b+f;if(R>=0&&R<B&&Gg>=0&&Gg<B&&Bb>=0&&Bb<B)hist[R*B*B+Gg*B+Bb]=1}}
+  const cand=new Uint8Array(N);for(let i=0;i<N;i++)cand[i]=hist[bin(i)]&&G[i]<42&&ok(i)?1:0;
+  const wide=dilate(cand,w,h,3),next=new Uint8Array(N),st=[];for(let i=0;i<N;i++)if(cur[i]&&wide[i]){next[i]=1;st.push(i)}
+  while(st.length){const i=st.pop();near4(i,w,h,j=>{if(!next[j]&&wide[j]){next[j]=1;st.push(j)}})}
+  for(let i=0;i<N;i++)next[i]=next[i]&&(cand[i]||seed[i]);cur=next}
+ return{w,h,m:cur,d}}
+function segObject(strokes){const{w,h,d}=segData(384),N=w*h,fg=new Uint8Array(N),r=Math.max(2,Math.round(Math.max(w,h)*.008));
+ let x0=w,y0=h,x1=0,y1=0;
+ for(const s of strokes)for(let k=0;k<s.length;k++){const a=s[k],b=s[Math.min(k+1,s.length-1)],ax=a[0]*w,ay=a[1]*h,bx=b[0]*w,by=b[1]*h,n=Math.ceil(Math.hypot(bx-ax,by-ay))+1;
+  for(let t=0;t<=n;t++){const px=Math.round(ax+(bx-ax)*t/n),py=Math.round(ay+(by-ay)*t/n);x0=Math.min(x0,px);x1=Math.max(x1,px);y0=Math.min(y0,py);y1=Math.max(y1,py);
+   for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){const X=px+dx,Y=py+dy;if(dx*dx+dy*dy<=r*r&&X>=0&&Y>=0&&X<w&&Y<h)fg[Y*w+X]=1}}}
+ const pad=Math.round(Math.max(x1-x0,y1-y0)*.3+Math.max(w,h)*.07);x0=Math.max(0,x0-pad);y0=Math.max(0,y0-pad);x1=Math.min(w-1,x1+pad);y1=Math.min(h-1,y1+pad);
+ const lab=new Uint8Array(N),outside=i=>{const x=i%w,y=i/w|0;return x<x0||x>x1||y<y0||y>y1},edge=i=>{const x=i%w,y=i/w|0;return(x===x0&&x0>0)||(x===x1&&x1<w-1)||(y===y0&&y0>0)||(y===y1&&y1<h-1)};
+ const S1=[],S2=[];for(let i=0;i<N;i++){if(fg[i]){lab[i]=1;S1.push(i)}else if(outside(i)||edge(i)){lab[i]=2;S2.push(i)}}
+ if(!S2.length)for(let i=0;i<w;i++){lab[i]||(lab[i]=2,S2.push(i))}
+ const kmeans=list=>{const K=6,c=[];for(let k=0;k<K;k++){const i=list[Math.floor((k+.5)*list.length/K)];c.push([d[i*4],d[i*4+1],d[i*4+2]])}
+  const step=Math.max(1,list.length/3000|0);for(let it=0;it<8;it++){const s=c.map(()=>[0,0,0,0]);for(let n=0;n<list.length;n+=step){const i=list[n];let best=0,bd=1e9;c.forEach((m,k)=>{const v=Math.abs(m[0]-d[i*4])+Math.abs(m[1]-d[i*4+1])+Math.abs(m[2]-d[i*4+2]);if(v<bd){bd=v;best=k}});for(let j=0;j<3;j++)s[best][j]+=d[i*4+j];s[best][3]++}s.forEach((v,k)=>{if(v[3])c[k]=[v[0]/v[3],v[1]/v[3],v[2]/v[3]]})}return c};
+ let cf=kmeans(S1);const cb=kmeans(S2),dist=(c,i)=>{let b=1e9;for(const m of c){const v=(Math.abs(m[0]-d[i*4])+Math.abs(m[1]-d[i*4+1])+Math.abs(m[2]-d[i*4+2]))/3;if(v<b)b=v}return b};
+ /* se o dedo escapou para o fundo, descarta essa pequena parte do traço */
+ const gap=(a,b)=>(Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])+Math.abs(a[2]-b[2]))/3,count=cf.map(()=>0),who=S1.map(i=>{let best=0,bd=1e9;cf.forEach((m,k)=>{const v=gap(m,[d[i*4],d[i*4+1],d[i*4+2]]);if(v<bd){bd=v;best=k}});count[best]++;return best});
+ const stray=cf.map((m,k)=>count[k]<S1.length*.22&&cb.some(o=>gap(m,o)<16));
+ if(stray.some(Boolean)&&!stray.every(Boolean)){S1.forEach((i,n)=>{if(stray[who[n]])lab[i]=0});const kept=S1.filter(i=>lab[i]===1);S1.length=0;for(const i of kept)S1.push(i);cf=cf.filter((_,k)=>!stray[k])}
+ /* inundação por prioridade: cada lado avança primeiro pelo que é parecido */
+ const Q=Array.from({length:1024},()=>[]);let low=0;const push=(j,from)=>{const l=lab[from],p=Math.min(1023,Math.round(diff(d,from,j)*3+Math.max(0,dist(l===1?cf:cb,j)-dist(l===1?cb:cf,j))*4));Q[p].push(j,l);if(p<low)low=p};
+ for(const i of[...S1,...S2])near4(i,w,h,j=>{if(!lab[j])push(j,i)});
+ for(;;){while(low<1024&&!Q[low].length)low++;if(low>=1024)break;const l=Q[low].pop(),i=Q[low].pop();if(lab[i])continue;lab[i]=l;near4(i,w,h,j=>{if(!lab[j])push(j,i)})}
+ const m=new Uint8Array(N);for(let i=0;i<N;i++)m[i]=lab[i]===1?1:0;return{w,h,m,d}}
+/* ajusta a borda da seleção às bordas reais da foto (filtro guiado) */
+function box(a,w,h,r){const t=new Float32Array(w*h),o=new Float32Array(w*h);
+ for(let y=0;y<h;y++){let s=0;const row=y*w;for(let x=-r;x<=r;x++)s+=a[row+clamp(x,0,w-1)];for(let x=0;x<w;x++){t[row+x]=s/(2*r+1);s+=a[row+Math.min(w-1,x+r+1)]-a[row+Math.max(0,x-r)]}}
+ for(let x=0;x<w;x++){let s=0;for(let y=-r;y<=r;y++)s+=t[clamp(y,0,h-1)*w+x];for(let y=0;y<h;y++){o[y*w+x]=s/(2*r+1);s+=t[Math.min(h-1,y+r+1)*w+x]-t[Math.max(0,y-r)*w+x]}}return o}
+function refine(seg){const low=el('canvas',{width:seg.w,height:seg.h}),lx=low.getContext('2d'),im=lx.createImageData(seg.w,seg.h);for(let i=0;i<seg.m.length;i++){const v=seg.m[i]?255:0;im.data.set([v,v,v,255],i*4)}lx.putImageData(im,0,0);
+ const k=Math.min(1,900/Math.max(img.width,img.height)),w=Math.round(img.width*k),h=Math.round(img.height*k),c=el('canvas',{width:w,height:h}),x=c.getContext('2d',{willReadFrequently:true});
+ x.drawImage(low,0,0,w,h);const P=x.getImageData(0,0,w,h),p=new Float32Array(w*h),I=new Float32Array(w*h);for(let i=0;i<p.length;i++)p[i]=P.data[i*4]/255;
+ x.drawImage(healed,0,0,w,h);const G=x.getImageData(0,0,w,h).data;for(let i=0;i<I.length;i++)I[i]=(G[i*4]*.21+G[i*4+1]*.72+G[i*4+2]*.07)/255;
+ const r=4,mI=box(I,w,h,r),mp=box(p,w,h,r),Ip=box(I.map((v,i)=>v*p[i]),w,h,r),II=box(I.map(v=>v*v),w,h,r);
+ const A=new Float32Array(w*h),B=new Float32Array(w*h);for(let i=0;i<A.length;i++){A[i]=(Ip[i]-mI[i]*mp[i])/(II[i]-mI[i]*mI[i]+.0008);B[i]=mp[i]-A[i]*mI[i]}
+ const mA=box(A,w,h,r),mB=box(B,w,h,r),out=x.createImageData(w,h);for(let i=0;i<w*h;i++){const v=clamp((mA[i]*I[i]+mB[i]-.5)*1.6+.5,0,1)*255;out.data.set([v,v,v,255],i*4)}x.putImageData(out,0,0);return c}
+function autoMask(comp){const key=JSON.stringify([imgId,comp.type,comp.strokes,S.heal]);let c=segCache.get(key);
+ if(!c){if(comp.type===6&&!comp.strokes.length){c=el('canvas',{width:2,height:2});c.getContext('2d').fillRect(0,0,2,2)}else c=refine(comp.type===5?segSky():segObject(comp.strokes));
+  segCache.set(key,c);if(segCache.size>12)segCache.delete(segCache.keys().next().value)}
+ return c}
+const brushComps=()=>S.masks.flatMap(m=>m.comps.filter(isMap));
 const selComp=()=>S.masks[maskSel]?.comps[compSel];
 function applyBrush(){
- brushCanvas=[];brushComps().slice(0,4).forEach((b,i)=>{const k=Math.min(1,1024/Math.max(img.width,img.height)),c=el('canvas',{width:Math.round(img.width*k),height:Math.round(img.height*k)}),x=c.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);b.strokes.forEach(st=>paintStroke(c,st));brushCanvas[i]=c;upload(tBr[i],c)});brushDirty=false}
+ brushCanvas=[];brushComps().slice(0,4).forEach((b,i)=>{if(b.type>=5){const c=autoMask(b);brushCanvas[i]=c;upload(tBr[i],c);return}const k=Math.min(1,1024/Math.max(img.width,img.height)),c=el('canvas',{width:Math.round(img.width*k),height:Math.round(img.height*k)}),x=c.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);b.strokes.forEach(st=>paintStroke(c,st));brushCanvas[i]=c;upload(tBr[i],c)});brushDirty=false}
 /* converte máscaras salvas no formato antigo */
 function migrate(st){st.masks=(st.masks||[]).map((m,i)=>m.comps?m:{name:'Máscara '+(i+1),invert:m.invert,adj:m.adj,comps:[{type:m.type,sub:false,p:m.p,strokes:m.strokes||[],feather:m.feather??60}]});return st}
 function spline(pts){
@@ -358,7 +417,7 @@ function render(w,h){
  gl.uniform1i(PM.u('nm'),S.masks.length);gl.uniform1i(PM.u('onlyMask'),onlyMask);
  const A=new Float32Array(32),B=new Float32Array(32),R=new Float32Array(8),C=new Float32Array(16),D=new Float32Array(16),E=new Float32Array(16);let n=0,slot=0;
  S.masks.forEach((m,i)=>{const a=m.adj;E.set([m.invert?1:0,a.tint/100],i*4);C.set([a.exposure/20,a.contrast/100,a.highlights/100,a.shadows/100],i*4);D.set([a.temp/100,a.saturation/100,a.clarity/100,a.sharp/100],i*4);
-  for(const c of m.comps){if(n>=8)break;A.set([c.type,c.feather/100,i,c.sub?1:0],n*4);B.set(c.type===2?[slot++,0,0,0]:c.p,n*4);R[n]=(c.ang||0)*Math.PI/180;n++}});
+  for(const c of m.comps){if(n>=8)break;A.set([c.type,c.feather/100,i,c.sub?1:0],n*4);B.set(isMap(c)?[slot++,0,0,0]:c.p,n*4);R[n]=(c.ang||0)*Math.PI/180;n++}});
  gl.uniform1i(PM.u('nc'),n);gl.uniform1fv(PM.u('cR'),R);gl.uniform4fv(PM.u('cA'),A);gl.uniform4fv(PM.u('cB'),B);gl.uniform4fv(PM.u('mC'),C);gl.uniform4fv(PM.u('mD'),D);gl.uniform4fv(PM.u('mE'),E);
  gl.uniform1i(PM.u('showMask'),tab==='mask'&&overlayOn&&!exporting?maskSel:-1);
  gl.drawArrays(gl.TRIANGLES,0,3)}
@@ -389,6 +448,7 @@ function drawOverlay(){
   for(const[a,b]of[[x,y],[x+w,y],[x,y+h],[x+w,y+h]])handle(a,b)}
  if(tab==='blur'&&S.blur.amt){const b=S.blur,L=Math.max(img.width,img.height);ring(b.x,b.y,b.r/100*L/img.width,b.r/100*L/img.height);handle(...toScreen(b.x,b.y),'#1473e6')}
  if(split>=0){const x=base.x+Z.x+split*base.w*Z.s;ox.strokeStyle='#fff';ox.lineWidth=2;ox.beginPath();ox.moveTo(x,base.y+Z.y);ox.lineTo(x,base.y+Z.y+base.h*Z.s);ox.stroke();handle(x,base.y+Z.y+base.h*Z.s/2);ox.fillStyle='#fff';ox.font='12px system-ui';ox.shadowColor='#000';ox.shadowBlur=4;ox.textAlign='right';ox.fillText('Antes',x-8,base.y+Z.y+18);ox.textAlign='left';ox.fillText('Depois',x+8,base.y+Z.y+18);ox.shadowBlur=0}
+ if(drag?.kind==='obj'){ox.strokeStyle='rgba(20,115,230,.75)';ox.lineWidth=16;ox.lineCap=ox.lineJoin='round';ox.beginPath();drag.scr.forEach((p,i)=>i?ox.lineTo(...p):ox.moveTo(...p));ox.lineTo(...drag.scr.at(-1));ox.stroke()}
  const m=selComp();
  if(tab==='mask'&&m){const L=Math.max(img.width,img.height);
   if(m.type===1)ring(m.p[0],m.p[1],m.p[2]*L/img.width,m.p[3]*L/img.height,m.ang);
@@ -405,6 +465,7 @@ function startDrag(p){
   return{kind:'move',u,v,c:[...c]}}
  const m=selComp();
  if(tab==='mask'&&m&&m.type===3)return{kind:'pick',p,m};
+ if(tab==='mask'&&m&&m.type===6)return{kind:'obj',pts:[toSrc(...p)],scr:[p],m};
  if(tab==='mask'&&m){if(m.type===2){const st={pts:[toSrc(...p)],r:brush.size/1000,feather:brush.feather,erase:brush.erase};return{kind:'brush',st,m}}
   const i=maskHandles(m).findIndex(h=>near(p,toScreen(...h)));if(i>=0)return{kind:'mask',i,m,o:[...m.p]}}
  if(tab==='blur'){return{kind:'focus'}}
@@ -418,6 +479,7 @@ function moveDrag(p){
   let w=Math.max(.08,d.i?u-ax:ax-u),h=Math.max(.08,d.j?v-ay:ay-v);const mw=d.i?1-ax:ax,mh=d.j?1-ay:ay,r=ratioValue();
   if(r){const[ow,oh]=orient(),k=r*oh/ow;w=Math.min(Math.max(w,h*k),mw,mh*k);h=w/k}else{w=Math.min(w,mw);h=Math.min(h,mh)}
   S.geo.crop=[d.i?ax:ax-w,d.j?ay:ay-h,w,h]}
+ else if(d.kind==='obj'){d.pts.push(toSrc(...p));d.scr.push(p)}
  else if(d.kind==='brush'){d.st.pts.push(toSrc(...p));const i=brushComps().indexOf(d.m);const c=brushCanvas[i];if(c){paintStroke(c,{...d.st,pts:d.st.pts.slice(-2)});upload(tBr[i],c)}}
  else if(d.kind==='mask'){const[u,v]=toSrc(...p),P=d.m.p,L=Math.max(img.width,img.height);
   if(d.m.type===0){P[d.i*2]=u;P[d.i*2+1]=v}else if(d.i===0){P[0]=u;P[1]=v}else{const a=(d.m.ang||0)*Math.PI/180,x=(u-P[0])*img.width,y=(v-P[1])*img.height;if(d.i===1)P[2]=Math.max(.03,Math.abs(x*Math.cos(a)+y*Math.sin(a))/L);else P[3]=Math.max(.03,Math.abs(y*Math.cos(a)-x*Math.sin(a))/L)}}
@@ -428,6 +490,7 @@ function moveDrag(p){
 function endDrag(p){
  const d=drag;drag=null;if(!d)return;
  if((d.kind==='wb'||d.kind==='pick')&&near(p,d.p)){const c=sampleColor(...toSrc(...p));if(c){if(d.kind==='wb'){whiteBalance(c);wbPick=false;toast('Branco ajustado')}else{d.m.p=[...c.map(v=>v/255),d.m.p[3]];overlayOn=true}buildPanel()}}
+ if(d.kind==='obj'){d.m.strokes.push(d.pts.filter((_,i)=>i%2===0||i===d.pts.length-1));overlayOn=true;brushDirty=true;commit();buildPanel();draw();return}
  if(d.kind==='brush'){d.m.strokes.push(d.st);brushDirty=true}
  if(d.kind==='tap'&&near(p,d.p)){const[x,y]=toSrc(...p);if(x>=0&&x<=1&&y>=0&&y<=1){const r=healSet.size/1000,[sx,sy]=autoSource(x,y,r);S.heal.push({x,y,sx,sy,r,mode:healSet.mode});healDirty=true;buildPanel()}}
  if(d.kind!=='pan'&&d.kind!=='split')commit();if(d.kind==='mask')buildPanel();draw()}
@@ -546,13 +609,14 @@ crop(p){const g=S.geo;head(p,'Cortar',()=>Object.assign(g,{rot:0,flip:0,angle:0,
  el('div',{class:'row'},btn('Girar 90°',()=>{g.rot=(g.rot+1)%4;g.crop=[0,0,1,1];setRatio(g.ratio);commit();draw()}),btn('Espelhar',()=>{g.flip^=1;commit();draw()})))},
 mask(p){const m=S.masks[maskSel];
  if(maskPick||!m){const t=maskPick||{};head(p,t.add==null?'O que você quer selecionar?':t.sub?'Tirar de '+m.name:'Somar em '+m.name);
-  p.append(el('div',{class:'opts'},...[2,1,0,3,4].map(k=>{const b=el('button',{onclick:()=>addMask(k)});b.innerHTML=`<svg viewBox="0 0 24 24">${KICON[k]}</svg><span><b>${KIND[k]}</b><small>${KDESC[k]}</small></span>`;return b})));
+  p.append(el('div',{class:'opts'},...[5,6,2,1,0,3,4].map(k=>{const b=el('button',{onclick:()=>addMask(k)});b.innerHTML=`<svg viewBox="0 0 24 24">${KICON[k]}</svg><span><b>${KIND[k]}</b><small>${KDESC[k]}</small></span>`;return b})));
   if(m)p.append(el('div',{class:'row'},btn('Cancelar',()=>{maskPick=null;buildPanel()})));return}
  const c=selComp(),off=()=>{overlayOn=false};
  p.append(el('div',{class:'row top'},btn('+ Nova',()=>{maskPick={};buildPanel()}),...S.masks.map((k,i)=>btn(k.name,()=>{maskSel=i;compSel=0;overlayOn=true;buildPanel();draw()},{'aria-pressed':String(i===maskSel)}))),
   el('div',{class:'acts'},...[['Somar área',()=>{maskPick={add:maskSel,sub:false};buildPanel()}],['Tirar área',()=>{maskPick={add:maskSel,sub:true};buildPanel()}],['Inverter',()=>{m.invert=!m.invert;overlayOn=true;commit();draw()}],['Excluir',delMask]].map(([t,f])=>el('button',{onclick:f},t))));
  if(m.comps.length>1)p.append(el('div',{class:'row'},...m.comps.map((k,j)=>btn((k.sub?'− ':'+ ')+KSHORT[k.type],()=>{compSel=j;overlayOn=true;buildPanel();draw()},{'aria-pressed':String(j===compSel)})),btn('Remover área',()=>{m.comps.splice(compSel,1);compSel=0;if(!m.comps.length)return delMask();m.comps[0].sub=false;maskChanged()})));
  if(c.type===2)p.append(el('div',{class:'row'},btn('Pintar',()=>{brush.erase=false;buildPanel()},{'aria-pressed':String(!brush.erase)}),btn('Borracha',()=>{brush.erase=true;buildPanel()},{'aria-pressed':String(brush.erase)})),slider('Tamanho do pincel',brush,'size',10,250,{def:80}));
+ if(c.type===6)p.append(hint('Passe o dedo por cima do objeto. Passe de novo para incluir o que faltou.'),el('div',{class:'row'},btn('Refazer seleção',()=>{c.strokes=[];maskChanged()},{disabled:!c.strokes.length})));
  if(c.type<2)shapeSliders(p,c);
  if(c.type===1)p.append(slider('Suavidade da borda',c,'feather',0,100,{def:60,after:()=>{overlayOn=true}}));
  if(c.type===3){const o={v:Math.round(c.p[3]*100)};p.append(slider('Alcance da cor',o,'v',5,80,{def:30,after:()=>{c.p[3]=o.v/100;overlayOn=true}}))}
@@ -621,20 +685,20 @@ const EDIT=[['light','Luz'],['color','Cor'],['blur','Desfoque'],['effects','Efei
 for(const[id,n]of MAIN_TABS){const b=el('button',{onclick:()=>pickSection(id)});b.dataset.id=id;b.innerHTML=`<i>${svg(id)}</i><span>${n}</span>`;$('#main').append(b)}
 function tool(id,name,fn){const b=el('button',{onclick:fn});b.dataset.id=id;b.innerHTML=svg(id)+`<span>${name}</span>`;return b}
 $('#tools').append(tool('auto','Automático',()=>{autoTone();toast('Ajuste automático aplicado')}),el('span',{class:'sep'}),...EDIT.map(([id,n])=>tool(id,n,()=>pickTool(id))));
-const KIND=['Gradiente linear','Gradiente radial','Pincel','Faixa de cor','Faixa de luminosidade'];
-const KICON=['<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M4 14h16" stroke-dasharray="2 2"/>','<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" stroke-dasharray="2 2"/>','<path d="M20 4l-8 8M11 13c-4-1-5 2-5 4l-3 2c4 2 9 1 9-4z"/>','<path d="M12 3s7 7 7 11a7 7 0 0 1-14 0c0-4 7-11 7-11z"/>','<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/>'];
+const KIND=['Gradiente linear','Gradiente radial','Pincel','Faixa de cor','Faixa de luminosidade','Céu (automático)','Objeto'];
+const KICON=['<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M4 14h16" stroke-dasharray="2 2"/>','<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" stroke-dasharray="2 2"/>','<path d="M20 4l-8 8M11 13c-4-1-5 2-5 4l-3 2c4 2 9 1 9-4z"/>','<path d="M12 3s7 7 7 11a7 7 0 0 1-14 0c0-4 7-11 7-11z"/>','<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/>','<path d="M7 18h11a4 4 0 0 0 0-8 6 6 0 0 0-11.5 1.5A3.3 3.3 0 0 0 7 18z"/>','<path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/><circle cx="12" cy="12" r="4"/>'];
 const ico=d=>{const s=el('span',{class:'ic'});s.innerHTML=`<svg viewBox="0 0 24 24">${d}</svg>`;return s};
 function newComp(type,sub){const L=Math.max(img.width,img.height);return{type,sub,strokes:[],feather:60,p:type===0?[.5,.15,.5,.6]:type===1?[.5,.5,.3*img.width/L,.3*img.height/L]:type===3?[.5,.6,.8,.3]:type===4?[.65,1,0,0]:[0,0,0,0]}}
-const KDESC=['Um degradê, bom para o céu','Uma área oval, boa para um rosto ou objeto','Pinte com o dedo onde quiser','Toque numa cor da foto','Só as partes claras ou só as escuras'];
-const KSHORT=['Linear','Radial','Pincel','Cor','Luz'];
+const KDESC=['Um degradê, bom para o céu','Uma área oval, boa para um rosto ou objeto','Pinte com o dedo onde quiser','Toque numa cor da foto','Só as partes claras ou só as escuras','Encontra o céu sozinho','Passe o dedo por cima e ele seleciona'];
+const KSHORT=['Linear','Radial','Pincel','Cor','Luz','Céu','Objeto'];
 function maskChanged(){brushDirty=true;commit();buildPanel();draw()}
 function addMask(type){const t=maskPick||{};
- if(S.masks.reduce((n,m)=>n+m.comps.length,0)>=8)return toast('Máximo de 8 áreas');if(type===2&&brushComps().length>=4)return toast('Máximo de 4 pincéis');
+ if(S.masks.reduce((n,m)=>n+m.comps.length,0)>=8)return toast('Máximo de 8 áreas');if((type===2||type>=5)&&brushComps().length>=4)return toast('Máximo de 4 áreas de pincel, céu ou objeto');
  if(t.add==null){if(S.masks.length>=4)return toast('Máximo de 4 máscaras');let n=1;while(S.masks.some(m=>m.name==='Máscara '+n))n++;
   S.masks.push({name:'Máscara '+n,invert:false,adj:{exposure:0,contrast:0,highlights:0,shadows:0,temp:0,tint:0,saturation:0,clarity:0,sharp:0},comps:[newComp(type,false)]});maskSel=S.masks.length-1;compSel=0}
  else{maskSel=t.add;S.masks[maskSel].comps.push(newComp(type,t.sub));compSel=S.masks[maskSel].comps.length-1}
  maskPick=null;overlayOn=true;brush.erase=false;maskChanged();$('#panel').scrollTop=0;
- toast(type===2?'Pinte sobre a foto':type===3?'Toque na cor que quer selecionar':type===4?'A área aparece em vermelho':'Arraste os pontos na foto')}
+ toast(type===5?'Céu selecionado. Use Somar ou Tirar área para corrigir.':type===6?'Passe o dedo por cima do objeto':type===2?'Pinte sobre a foto':type===3?'Toque na cor que quer selecionar':type===4?'A área aparece em vermelho':'Arraste os pontos na foto')}
 function delMask(){S.masks.splice(maskSel,1);maskSel=S.masks.length-1;compSel=0;maskPick=null;maskChanged();toast('Máscara excluída. ↶ desfaz.')}
 function enterMask(){maskBackup=JSON.stringify(S.masks);maskSel=S.masks.length?clamp(maskSel,0,S.masks.length-1):-1;compSel=0;maskPick=null}
 function leaveMask(keep){if(!keep&&maskBackup!==null){S.masks=JSON.parse(maskBackup);maskSel=-1;brushDirty=true;commit()}maskBackup=null;section=tab=null;refresh()}
